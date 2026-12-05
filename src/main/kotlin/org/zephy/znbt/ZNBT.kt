@@ -1,0 +1,451 @@
+package org.zephy.znbt
+
+import com.google.gson.GsonBuilder
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonNull
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
+import net.fabricmc.api.ClientModInitializer
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents
+import net.minecraft.core.component.DataComponents
+import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.NbtOps
+import net.minecraft.nbt.Tag
+import net.minecraft.nbt.TagParser
+import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.component.CustomData
+import org.zephy.zcore.ItemUtils
+import org.zephy.zcore.ZCore
+import java.util.WeakHashMap
+
+object ZNBT : ClientModInitializer {
+    private const val IS_DEBUG = false
+    private const val NBT_ACTIONS_KEY = "nbtActions"
+    private const val DEFAULT_COMPONENT = "custom_data"
+
+    private val gson = GsonBuilder().serializeNulls().disableHtmlEscaping().create()
+    private val lock = Any()
+
+    private val NBT_TYPES = setOf(
+        "byte",
+        "short",
+        "int",
+        "long",
+        "float",
+        "double",
+        "string",
+        "byteArray",
+        "intArray",
+        "longArray",
+        "boolean",
+        "compoundTag",
+        "snbt",
+    )
+
+    private class ComponentTarget(
+        val read: (ItemStack) -> CompoundTag?,
+        val write: (ItemStack, CompoundTag) -> Unit,
+    )
+
+    private val componentTargets = mapOf(
+        DEFAULT_COMPONENT to ComponentTarget(ItemUtils::getCustomData, ItemUtils::setCustomData),
+    )
+
+    private class NbtAction(
+        val moduleName: String,
+        val action: String,
+        val component: String,
+        val path: String,
+        val type: String?,
+        val value: String?,
+        val priority: Int,
+    ) {
+        val key get() = "$moduleName:$component:$path"
+        val parsedValue: JsonElement by lazy { value?.let { JsonParser.parseString(it) } ?: JsonNull.INSTANCE }
+
+        fun toJson(): String = gson.toJson(JsonObject().apply {
+            addProperty("moduleName", moduleName)
+            addProperty("action", action)
+            addProperty("component", component)
+            addProperty("path", path)
+            addProperty("type", type)
+            addProperty("value", value)
+            addProperty("priority", priority)
+        })
+
+        companion object {
+            fun fromJson(json: String): NbtAction? = runCatching {
+                val obj = JsonParser.parseString(json).asJsonObject
+                fun str(name: String) = obj.get(name)?.takeUnless { it.isJsonNull }?.asString
+                NbtAction(
+                    moduleName = str("moduleName") ?: return null,
+                    action = str("action") ?: return null,
+                    component = str("component") ?: DEFAULT_COMPONENT,
+                    path = str("path") ?: return null,
+                    type = str("type"),
+                    value = str("value"),
+                    priority = obj.get("priority")?.takeUnless { it.isJsonNull }?.asDouble?.toInt() ?: 0,
+                )
+            }.getOrNull()
+        }
+    }
+
+    private class Stamp(val version: Int, val customData: CustomData?, val ok: Boolean)
+    private class Merged(val version: Int, val actions: List<NbtAction>)
+
+    // skyblockUUID -> moduleName -> actionKey -> action
+    private val registeredNbtChanges = HashMap<String, HashMap<String, LinkedHashMap<String, NbtAction>>>()
+
+    private var actionsVersion = 0
+    private val appliedStamps = WeakHashMap<ItemStack, Stamp>()
+    private val mergedCache = HashMap<String, Merged>()
+
+    override fun onInitializeClient() {
+        ClientTickEvents.END_CLIENT_TICK.register { replayAllSlots() }
+        ClientPlayConnectionEvents.DISCONNECT.register { _, _ -> unload() }
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun set(
+        item: Any?,
+        moduleName: String,
+        path: String,
+        value: Any?,
+        type: String?,
+        component: String? = DEFAULT_COMPONENT,
+        priority: Int = 0,
+    ): Boolean {
+        requireNotNull(value) { "ZNBT.set: value is undefined" }
+        requireNotNull(type) { "ZNBT.set: type is undefined" }
+        requireNotNull(component) { "ZNBT.set: component is undefined" }
+        val json = if (value is Tag) JsonPrimitive(value.toString()) else toJson(value)
+        return applyNbtChange(item, NbtAction(moduleName, "set", component, path, type, gson.toJson(json), priority))
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun remove(
+        item: Any?,
+        moduleName: String,
+        path: String,
+        component: String? = DEFAULT_COMPONENT,
+        priority: Int = 0,
+    ): Boolean {
+        requireNotNull(component) { "ZNBT.remove: component is undefined" }
+        return applyNbtChange(item, NbtAction(moduleName, "remove", component, path, null, null, priority))
+    }
+
+    @JvmStatic
+    fun replay(item: Any?): Boolean {
+        val itemStack = ItemUtils.getItemStack(item) ?: return false
+        return synchronized(lock) { replayNbtActions(itemStack) }
+    }
+
+    @JvmStatic
+    fun clearAll() = synchronized(lock) {
+        registeredNbtChanges.clear()
+        bump()
+    }
+
+    @JvmStatic
+    fun clearModule(moduleName: String) = synchronized(lock) {
+        registeredNbtChanges.values.forEach { it.remove(moduleName) }
+        registeredNbtChanges.values.removeIf { it.isEmpty() }
+        bump()
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun clearItem(item: Any?, itemUUID: String? = null): Boolean = synchronized(lock) {
+        val itemStack = ItemUtils.getItemStack(item)
+        if (itemStack != null) {
+            val target = componentTargets.getValue(DEFAULT_COMPONENT)
+            val nbt = target.read(itemStack)
+            if (nbt != null && nbt.contains(NBT_ACTIONS_KEY)) {
+                nbt.remove(NBT_ACTIONS_KEY)
+                target.write(itemStack, nbt)
+            }
+        }
+
+        val uuid = itemUUID ?: itemStack?.let(ItemUtils::getSkyblockItemUUID)
+        if (uuid != null) registeredNbtChanges.remove(uuid)
+        bump()
+        true
+    }
+
+    @JvmStatic
+    fun unload() = synchronized(lock) {
+        registeredNbtChanges.clear()
+        bump()
+    }
+
+    @JvmStatic
+    fun onTooltip(itemStack: ItemStack) {
+        if (!ZCore.isRenderThread()) return
+        try {
+            synchronized(lock) { replayNbtActions(itemStack) }
+        } catch (e: Exception) {
+            ZCore.debug(IS_DEBUG, "ZNBT:Tooltip", "Replay failed", e)
+        }
+    }
+
+    private fun replayAllSlots() {
+        val player = ZCore.getMinecraft().player ?: return
+        try {
+            synchronized(lock) {
+                for (slot in player.containerMenu.slots) {
+                    val itemStack = slot.item
+                    if (itemStack.isEmpty) continue
+                    replayNbtActions(itemStack)
+                }
+            }
+        } catch (e: Exception) {
+            ZCore.debug(IS_DEBUG, "ZNBT:Tick", "Replay failed", e)
+        }
+    }
+
+    private fun bump() {
+        actionsVersion++
+        appliedStamps.clear()
+        mergedCache.clear()
+    }
+
+    private fun applyNbtChange(item: Any?, action: NbtAction): Boolean {
+        val itemStack = ItemUtils.getItemStack(item) ?: throw IllegalArgumentException("Invalid item")
+
+        require(action.path.split(".")[0] != NBT_ACTIONS_KEY) { "The $NBT_ACTIONS_KEY key is reserved" }
+        require(action.component in componentTargets) { "Unknown NBT component: ${action.component}" }
+        if (action.action == "set") {
+            require(action.type in NBT_TYPES) { "Unknown or missing NBT type: ${action.type}" }
+        }
+
+        return synchronized(lock) {
+            registerNbtAction(itemStack, action)
+            val ok = applyNbtActions(itemStack, listOf(action))
+            appliedStamps.remove(itemStack)
+            ok
+        }
+    }
+
+    private fun registerNbtAction(itemStack: ItemStack, action: NbtAction) {
+        if (ZCore.isOnHypixel()) {
+            ItemUtils.getSkyblockItemUUID(itemStack)?.let { cacheNbtAction(it, action.key, action) }
+        }
+        persistNbtAction(itemStack, action)
+        actionsVersion++
+    }
+
+    private fun cacheNbtAction(skyblockUUID: String, key: String, action: NbtAction) {
+        registeredNbtChanges
+            .getOrPut(skyblockUUID) { HashMap() }
+            .getOrPut(action.moduleName) { LinkedHashMap() }[key] = action
+        mergedCache.remove(skyblockUUID)
+    }
+
+    private fun persistNbtAction(itemStack: ItemStack, action: NbtAction) {
+        val json = action.toJson()
+        val target = componentTargets.getValue(DEFAULT_COMPONENT)
+        val root = target.read(itemStack) ?: return
+        val store = getChildCompound(root, NBT_ACTIONS_KEY, true)!!
+
+        if (store.getString(action.key).orElse(null) == json) return
+        store.putString(action.key, json)
+        target.write(itemStack, root)
+    }
+
+    private fun loadNbtActions(itemStack: ItemStack): LinkedHashMap<String, NbtAction> {
+        val actions = LinkedHashMap<String, NbtAction>()
+        val root = componentTargets.getValue(DEFAULT_COMPONENT).read(itemStack) ?: return actions
+        val store = getChildCompound(root, NBT_ACTIONS_KEY, false) ?: return actions
+        for (key in store.keySet()) {
+            val json = store.getString(key).orElse(null) ?: continue
+            NbtAction.fromJson(json)?.let { actions[key] = it }
+        }
+        return actions
+    }
+
+    private fun sortActions(actions: Collection<NbtAction>): List<NbtAction> =
+        actions.sortedWith(compareBy<NbtAction> { it.priority }.thenBy { it.moduleName })
+
+    private fun resolveActions(itemStack: ItemStack): List<NbtAction> {
+        if (ZCore.isOnHypixel()) {
+            val skyblockUUID = ItemUtils.getSkyblockItemUUID(itemStack)
+            if (skyblockUUID != null) {
+                mergedCache[skyblockUUID]?.takeIf { it.version == actionsVersion }?.let { return it.actions }
+
+                val registered = registeredNbtChanges[skyblockUUID]
+                val actions = if (registered != null) {
+                    LinkedHashMap<String, NbtAction>().apply { registered.values.forEach(::putAll) }
+                } else {
+                    loadNbtActions(itemStack).also { loaded ->
+                        loaded.forEach { (key, action) -> cacheNbtAction(skyblockUUID, key, action) }
+                    }
+                }
+                val merged = Merged(actionsVersion, sortActions(actions.values))
+                mergedCache[skyblockUUID] = merged
+                return merged.actions
+            }
+        }
+        return sortActions(loadNbtActions(itemStack).values)
+    }
+
+    private fun replayNbtActions(itemStack: ItemStack): Boolean {
+        val stamp = appliedStamps[itemStack]
+        val cdBefore = itemStack.get(DataComponents.CUSTOM_DATA)
+        if (stamp != null && stamp.version == actionsVersion && stamp.customData === cdBefore) return stamp.ok
+
+        val actions = resolveActions(itemStack)
+        val ok = actions.isEmpty() || applyNbtActions(itemStack, actions)
+
+        appliedStamps[itemStack] = Stamp(actionsVersion, itemStack.get(DataComponents.CUSTOM_DATA), ok)
+        return ok
+    }
+
+    private fun applyNbtActions(itemStack: ItemStack, actions: List<NbtAction>): Boolean {
+        var ok = true
+        for ([componentName, componentActions] in actions.groupBy { it.component }) {
+            val target = componentTargets[componentName]
+            if (target == null) {
+                ok = false
+                ZCore.debug(IS_DEBUG, "ZNBT:NBT", "Unknown component: $componentName")
+                continue
+            }
+
+            try {
+                val tag = target.read(itemStack) ?: continue
+                var changed = false
+                for (action in componentActions) {
+                    if (applyNbtAction(tag, action)) changed = true
+                }
+                if (changed) target.write(itemStack, tag)
+            } catch (e: Exception) {
+                ok = false
+                ZCore.debug(IS_DEBUG, "ZNBT:NBT:$componentName", "Error", e)
+            }
+        }
+        return ok
+    }
+
+    private fun getChildCompound(parent: CompoundTag, key: String, create: Boolean): CompoundTag? {
+        parent.getCompound(key).orElse(null)?.let { return it }
+        if (!create) return null
+        return CompoundTag().also { parent.put(key, it) }
+    }
+
+    private fun applyNbtAction(root: CompoundTag, action: NbtAction): Boolean {
+        val parts = action.path.split(".").filter { it.isNotEmpty() }.toMutableList()
+        require(parts.isNotEmpty()) { "NBT path is empty" }
+
+        val last = parts.removeAt(parts.lastIndex)
+        val isSet = action.action == "set"
+        var changed = false
+        var current = root
+        for (part in parts) {
+            val existed = current.contains(part)
+            current = getChildCompound(current, part, isSet) ?: return false
+            if (!existed) changed = true
+        }
+
+        if (!isSet) {
+            if (!current.contains(last)) return changed
+            current.remove(last)
+            return true
+        }
+        return putNbtValue(current, last, action.parsedValue, action.type!!) || changed
+    }
+
+    private fun putNbtValue(compound: CompoundTag, key: String, value: JsonElement, type: String): Boolean {
+        val prev = compound.get(key)?.copy()
+        when (type) {
+            "snbt", "compoundTag" -> compound.put(key, TagParser.create(NbtOps.INSTANCE).parseFully(jsString(value)))
+            "string" -> compound.putString(key, jsString(value))
+            "boolean" -> compound.putBoolean(key, jsTruthy(value))
+            "byte" -> compound.putByte(key, jsNumber(value).toInt().toByte())
+            "short" -> compound.putShort(key, jsNumber(value).toInt().toShort())
+            "int" -> compound.putInt(key, jsNumber(value).toInt())
+            "long" -> compound.putLong(key, jsLong(value))
+            "float" -> compound.putFloat(key, jsNumber(value).toFloat())
+            "double" -> compound.putDouble(key, jsNumber(value))
+            "byteArray" -> compound.putByteArray(key, jsArray(value).map { jsNumber(it).toInt().toByte() }.toByteArray())
+            "intArray" -> compound.putIntArray(key, jsArray(value).map { jsNumber(it).toInt() }.toIntArray())
+            "longArray" -> compound.putLongArray(key, jsArray(value).map(::jsLong).toLongArray())
+            else -> throw IllegalArgumentException("Unknown NBT type: $type")
+        }
+        return prev == null || prev != compound.get(key)
+    }
+
+    private fun jsArray(value: JsonElement): List<JsonElement> =
+        if (value.isJsonArray) value.asJsonArray.toList() else listOf(value)
+
+    private fun jsString(value: JsonElement): String = when {
+        value.isJsonNull -> "null"
+        value.isJsonArray -> value.asJsonArray.joinToString(",") { if (it.isJsonNull) "" else jsString(it) }
+        value.isJsonObject -> value.toString()
+        value.asJsonPrimitive.isNumber -> formatNumber(value.asDouble)
+        else -> value.asString
+    }
+
+    private fun jsNumber(value: JsonElement): Double = when {
+        value.isJsonNull -> 0.0
+        value.isJsonPrimitive -> {
+            val primitive = value.asJsonPrimitive
+            when {
+                primitive.isNumber -> primitive.asDouble
+                primitive.isBoolean -> if (primitive.asBoolean) 1.0 else 0.0
+                else -> primitive.asString.trim().let { if (it.isEmpty()) 0.0 else it.toDoubleOrNull() ?: Double.NaN }
+            }
+        }
+        else -> Double.NaN
+    }
+
+    private fun jsLong(value: JsonElement): Long {
+        if (value.isJsonPrimitive && value.asJsonPrimitive.isString) return value.asString.trim().toLong()
+        if (value.isJsonPrimitive && value.asJsonPrimitive.isNumber) return value.asJsonPrimitive.asNumber.let {
+            if (it.toString().contains('.')) it.toDouble().toLong() else it.toLong()
+        }
+        return jsNumber(value).toLong()
+    }
+
+    private fun jsTruthy(value: JsonElement): Boolean = when {
+        value.isJsonNull -> false
+        value.isJsonPrimitive -> {
+            val primitive = value.asJsonPrimitive
+            when {
+                primitive.isBoolean -> primitive.asBoolean
+                primitive.isNumber -> primitive.asDouble.let { it != 0.0 && !it.isNaN() }
+                else -> primitive.asString.isNotEmpty()
+            }
+        }
+        else -> true
+    }
+
+    private fun formatNumber(d: Double): String =
+        if (d % 1.0 == 0.0 && !d.isInfinite() && kotlin.math.abs(d) < 1e21) d.toLong().toString() else d.toString()
+
+    private fun toJson(value: Any?): JsonElement = when (value) {
+        null -> JsonNull.INSTANCE
+        is JsonElement -> value
+        is Boolean -> JsonPrimitive(value)
+        is Double -> if (value % 1.0 == 0.0 && !value.isInfinite() && kotlin.math.abs(value) < 9.007199254740992E15) {
+            JsonPrimitive(value.toLong())
+        } else {
+            JsonPrimitive(value)
+        }
+        is Float -> toJson(value.toDouble())
+        is Number -> JsonPrimitive(value)
+        is CharSequence -> JsonPrimitive(value.toString())
+        is Char -> JsonPrimitive(value.toString())
+        is ByteArray -> JsonArray().apply { value.forEach { add(it) } }
+        is IntArray -> JsonArray().apply { value.forEach { add(it) } }
+        is LongArray -> JsonArray().apply { value.forEach { add(it) } }
+        is Array<*> -> JsonArray().apply { value.forEach { add(toJson(it)) } }
+        is List<*> -> JsonArray().apply { value.forEach { add(toJson(it)) } }
+        is Map<*, *> -> JsonObject().apply { value.forEach { (k, v) -> add(k.toString(), toJson(v)) } }
+        is Iterable<*> -> JsonArray().apply { value.forEach { add(toJson(it)) } }
+        else -> JsonPrimitive(value.toString())
+    }
+}

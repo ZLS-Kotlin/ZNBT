@@ -1,0 +1,14 @@
+{
+    "required": true,
+    "minVersion": "0.8",
+    "package": "org.zephy.znbt.mixins",
+    "compatibilityLevel": "$compatibilityLevel",
+    "mixins": [],
+    "client": [
+        "ItemStackMixin"
+    ],
+    "server": [],
+    "injectors": {
+        "defaultRequire": 1
+    }
+}
