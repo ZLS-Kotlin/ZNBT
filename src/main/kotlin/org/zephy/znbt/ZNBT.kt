@@ -20,6 +20,7 @@ import net.minecraft.world.item.component.CustomData
 import org.zephy.zcore.ItemUtils
 import org.zephy.zcore.ZCore
 import java.util.WeakHashMap
+import kotlin.random.Random
 
 object ZNBT : ClientModInitializer {
     private const val IS_DEBUG = false
@@ -62,9 +63,11 @@ object ZNBT : ClientModInitializer {
         val type: String?,
         val value: String?,
         val priority: Int,
+        val session: Int = ZNBT.session,
     ) {
         val key get() = "$moduleName:$component:$path"
         val parsedValue: JsonElement by lazy { value?.let { JsonParser.parseString(it) } ?: JsonNull.INSTANCE }
+        val json: String by lazy { toJson() }
 
         fun toJson(): String = gson.toJson(JsonObject().apply {
             addProperty("moduleName", moduleName)
@@ -74,6 +77,7 @@ object ZNBT : ClientModInitializer {
             addProperty("type", type)
             addProperty("value", value)
             addProperty("priority", priority)
+            addProperty("session", session)
         })
 
         companion object {
@@ -88,6 +92,7 @@ object ZNBT : ClientModInitializer {
                     type = str("type"),
                     value = str("value"),
                     priority = obj.get("priority")?.takeUnless { it.isJsonNull }?.asDouble?.toInt() ?: 0,
+                    session = obj.get("session")?.takeUnless { it.isJsonNull }?.asInt ?: return null,
                 )
             }.getOrNull()
         }
@@ -100,6 +105,7 @@ object ZNBT : ClientModInitializer {
     private val registeredNbtChanges = HashMap<String, HashMap<String, LinkedHashMap<String, NbtAction>>>()
 
     private var actionsVersion = 0
+    private var session = Random.nextInt()
     private val appliedStamps = WeakHashMap<ItemStack, Stamp>()
     private val mergedCache = HashMap<String, Merged>()
 
@@ -180,6 +186,7 @@ object ZNBT : ClientModInitializer {
     @JvmStatic
     fun unload() = synchronized(lock) {
         registeredNbtChanges.clear()
+        session = Random.nextInt()
         bump()
     }
 
@@ -224,37 +231,42 @@ object ZNBT : ClientModInitializer {
         }
 
         return synchronized(lock) {
-            registerNbtAction(itemStack, action)
+            if (!registerNbtAction(itemStack, action)) return@synchronized replayNbtActions(itemStack)
             val ok = applyNbtActions(itemStack, listOf(action))
             appliedStamps.remove(itemStack)
             ok
         }
     }
 
-    private fun registerNbtAction(itemStack: ItemStack, action: NbtAction) {
+    private fun registerNbtAction(itemStack: ItemStack, action: NbtAction): Boolean {
+        var changed = false
         if (ZCore.isOnHypixel()) {
-            ItemUtils.getSkyblockItemUUID(itemStack)?.let { cacheNbtAction(it, action.key, action) }
+            ItemUtils.getSkyblockItemUUID(itemStack)?.let { changed = cacheNbtAction(it, action.key, action) }
         }
-        persistNbtAction(itemStack, action)
-        actionsVersion++
+        if (persistNbtAction(itemStack, action)) changed = true
+        if (changed) actionsVersion++
+        return changed
     }
 
-    private fun cacheNbtAction(skyblockUUID: String, key: String, action: NbtAction) {
-        registeredNbtChanges
+    private fun cacheNbtAction(skyblockUUID: String, key: String, action: NbtAction): Boolean {
+        val moduleActions = registeredNbtChanges
             .getOrPut(skyblockUUID) { HashMap() }
-            .getOrPut(action.moduleName) { LinkedHashMap() }[key] = action
+            .getOrPut(action.moduleName) { LinkedHashMap() }
+        if (moduleActions[key]?.json == action.json) return false
+        moduleActions[key] = action
         mergedCache.remove(skyblockUUID)
+        return true
     }
 
-    private fun persistNbtAction(itemStack: ItemStack, action: NbtAction) {
-        val json = action.toJson()
+    private fun persistNbtAction(itemStack: ItemStack, action: NbtAction): Boolean {
         val target = componentTargets.getValue(DEFAULT_COMPONENT)
-        val root = target.read(itemStack) ?: return
+        val root = target.read(itemStack) ?: return false
         val store = getChildCompound(root, NBT_ACTIONS_KEY, true)!!
 
-        if (store.getString(action.key).orElse(null) == json) return
-        store.putString(action.key, json)
+        if (store.getString(action.key).orElse(null) == action.json) return false
+        store.putString(action.key, action.json)
         target.write(itemStack, root)
+        return true
     }
 
     private fun loadNbtActions(itemStack: ItemStack): LinkedHashMap<String, NbtAction> {
@@ -263,7 +275,7 @@ object ZNBT : ClientModInitializer {
         val store = getChildCompound(root, NBT_ACTIONS_KEY, false) ?: return actions
         for (key in store.keySet()) {
             val json = store.getString(key).orElse(null) ?: continue
-            NbtAction.fromJson(json)?.let { actions[key] = it }
+            NbtAction.fromJson(json)?.takeIf { it.session == session }?.let { actions[key] = it }
         }
         return actions
     }
@@ -426,8 +438,14 @@ object ZNBT : ClientModInitializer {
     private fun formatNumber(d: Double): String =
         if (d % 1.0 == 0.0 && !d.isInfinite() && kotlin.math.abs(d) < 1e21) d.toLong().toString() else d.toString()
 
-    private fun toJson(value: Any?): JsonElement = when (value) {
-        null -> JsonNull.INSTANCE
+    private fun isUndefined(value: Any?): Boolean = value?.javaClass?.name == "org.mozilla.javascript.Undefined"
+
+    private fun toJson(value: Any?): JsonElement = when {
+        value == null || isUndefined(value) -> JsonNull.INSTANCE
+        else -> toJsonValue(value)
+    }
+
+    private fun toJsonValue(value: Any): JsonElement = when (value) {
         is JsonElement -> value
         is Boolean -> JsonPrimitive(value)
         is Double -> if (value % 1.0 == 0.0 && !value.isInfinite() && kotlin.math.abs(value) < 9.007199254740992E15) {
@@ -444,7 +462,7 @@ object ZNBT : ClientModInitializer {
         is LongArray -> JsonArray().apply { value.forEach { add(it) } }
         is Array<*> -> JsonArray().apply { value.forEach { add(toJson(it)) } }
         is List<*> -> JsonArray().apply { value.forEach { add(toJson(it)) } }
-        is Map<*, *> -> JsonObject().apply { value.forEach { (k, v) -> add(k.toString(), toJson(v)) } }
+        is Map<*, *> -> JsonObject().apply { value.forEach { (k, v) -> if (!isUndefined(v)) add(k.toString(), toJson(v)) } }
         is Iterable<*> -> JsonArray().apply { value.forEach { add(toJson(it)) } }
         else -> JsonPrimitive(value.toString())
     }
