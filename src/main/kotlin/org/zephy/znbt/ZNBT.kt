@@ -22,15 +22,18 @@ import net.minecraft.nbt.TagParser
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.component.CustomData
 import org.zephy.zcore.ItemUtils
+import org.zephy.zcore.TextUtils
 import org.zephy.zcore.ZCore
 import java.io.ByteArrayInputStream
 import java.util.WeakHashMap
 import kotlin.random.Random
 
 object ZNBT : ClientModInitializer {
-    private const val IS_DEBUG = false
     private const val NBT_ACTIONS_KEY = "nbtActions"
     private const val DEFAULT_COMPONENT = "custom_data"
+
+    @JvmStatic
+    var isDebug = false
 
     private val gson = GsonBuilder().serializeNulls().disableHtmlEscaping().create()
     private val lock = Any()
@@ -212,10 +215,10 @@ object ZNBT : ClientModInitializer {
     @JvmStatic
     fun createItem(options: Map<*, *>): CompoundTag {
         val components = CompoundTag()
-        option(options, "name")?.let { components.putString("minecraft:custom_name", it.toString()) }
+        option(options, "name")?.let { components.put("minecraft:custom_name", textTag(it)) }
         (option(options, "lore") as? List<*>)?.let { lines ->
             val lore = ListTag()
-            lines.forEach { lore.add(StringTag.valueOf(it.toString())) }
+            lines.forEach { lore.add(textTag(it)) }
             components.put("minecraft:lore", lore)
         }
         (option(options, "color") as? Number)?.let { components.putInt("minecraft:dyed_color", it.toInt()) }
@@ -233,10 +236,10 @@ object ZNBT : ClientModInitializer {
             profile.put("properties", properties)
             components.put("minecraft:profile", profile)
         }
-        option(options, "customData")?.let { components.put("minecraft:custom_data", it as Tag) }
+        option(options, "customData")?.let { components.put("minecraft:custom_data", tagOf(it)) }
 
         val item = CompoundTag()
-        item.putString("id", option(options, "id").toString())
+        item.putString("id", option(options, "id")?.toString() ?: "minecraft:air")
         item.putInt("count", (option(options, "count") as? Number)?.toInt() ?: 1)
         item.put("components", components)
         return item
@@ -347,6 +350,17 @@ object ZNBT : ClientModInitializer {
 
     private fun option(options: Map<*, *>, key: String): Any? = options[key]?.takeUnless(::isUndefined)
 
+    private fun textTag(value: Any?): CompoundTag = CompoundTag().apply {
+        putString("text", TextUtils.toFormattedString(value))
+        putBoolean("italic", false)
+    }
+
+    private fun tagOf(value: Any): Tag {
+        if (value is Tag) return value
+        val wrapped = runCatching { value.javaClass.getMethod("toMC").invoke(value) as? Tag }.getOrNull()
+        return wrapped ?: requireNotNull(ItemUtils.objectToNBTTag(value)) { "customData is not NBT: ${value.javaClass.simpleName}" }
+    }
+
     private fun compoundOf(nbt: Tag): CompoundTag = nbt as CompoundTag
 
     private fun tagListOf(nbt: Tag): ListTag = nbt as ListTag
@@ -357,7 +371,7 @@ object ZNBT : ClientModInitializer {
         try {
             synchronized(lock) { replayNbtActions(itemStack) }
         } catch (e: Exception) {
-            ZCore.debug(IS_DEBUG, "ZNBT:Tooltip", "Replay failed", e)
+            ZCore.debug(isDebug, "ZNBT:Tooltip", "Replay failed", e)
         }
     }
 
@@ -372,7 +386,7 @@ object ZNBT : ClientModInitializer {
                 }
             }
         } catch (e: Exception) {
-            ZCore.debug(IS_DEBUG, "ZNBT:Tick", "Replay failed", e)
+            ZCore.debug(isDebug, "ZNBT:Tick", "Replay failed", e)
         }
     }
 
@@ -484,7 +498,7 @@ object ZNBT : ClientModInitializer {
             val target = componentTargets[componentName]
             if (target == null) {
                 ok = false
-                ZCore.debug(IS_DEBUG, "ZNBT:NBT", "Unknown component: $componentName")
+                ZCore.debug(isDebug, "ZNBT:NBT", "Unknown component: $componentName")
                 continue
             }
 
@@ -497,7 +511,7 @@ object ZNBT : ClientModInitializer {
                 if (changed) target.write(itemStack, tag)
             } catch (e: Exception) {
                 ok = false
-                ZCore.debug(IS_DEBUG, "ZNBT:NBT:$componentName", "Error", e)
+                ZCore.debug(isDebug, "ZNBT:NBT:$componentName", "Error", e)
             }
         }
         return ok
