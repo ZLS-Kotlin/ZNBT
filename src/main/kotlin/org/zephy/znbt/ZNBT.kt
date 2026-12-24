@@ -12,13 +12,18 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents
 import net.minecraft.core.component.DataComponents
 import net.minecraft.nbt.CompoundTag
+import net.minecraft.nbt.ListTag
+import net.minecraft.nbt.NbtAccounter
+import net.minecraft.nbt.NbtIo
 import net.minecraft.nbt.NbtOps
+import net.minecraft.nbt.StringTag
 import net.minecraft.nbt.Tag
 import net.minecraft.nbt.TagParser
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.component.CustomData
 import org.zephy.zcore.ItemUtils
 import org.zephy.zcore.ZCore
+import java.io.ByteArrayInputStream
 import java.util.WeakHashMap
 import kotlin.random.Random
 
@@ -189,6 +194,162 @@ object ZNBT : ClientModInitializer {
         session = Random.nextInt()
         bump()
     }
+
+    @JvmStatic
+    fun getCustomDataComponent(itemStack: ItemStack): CustomData? = itemStack.get(DataComponents.CUSTOM_DATA)
+
+    @JvmStatic
+    fun createCompound(): CompoundTag = CompoundTag()
+
+    @JvmStatic
+    fun createList(): ListTag = ListTag()
+
+    @JvmStatic
+    fun readCompressed(bytes: ByteArray): CompoundTag {
+        return NbtIo.readCompressed(ByteArrayInputStream(bytes), NbtAccounter.unlimitedHeap())
+    }
+
+    @JvmStatic
+    fun createItem(options: Map<*, *>): CompoundTag {
+        val components = CompoundTag()
+        option(options, "name")?.let { components.putString("minecraft:custom_name", it.toString()) }
+        (option(options, "lore") as? List<*>)?.let { lines ->
+            val lore = ListTag()
+            lines.forEach { lore.add(StringTag.valueOf(it.toString())) }
+            components.put("minecraft:lore", lore)
+        }
+        (option(options, "color") as? Number)?.let { components.putInt("minecraft:dyed_color", it.toInt()) }
+        option(options, "tooltipStyle")?.let { components.putString("minecraft:tooltip_style", it.toString()) }
+        if (option(options, "glint") == true) {
+            components.putBoolean("minecraft:enchantment_glint_override", true)
+        }
+        option(options, "skullTexture")?.let { texture ->
+            val property = CompoundTag()
+            property.putString("name", "textures")
+            property.putString("value", texture.toString())
+            val properties = ListTag()
+            properties.add(property)
+            val profile = CompoundTag()
+            profile.put("properties", properties)
+            components.put("minecraft:profile", profile)
+        }
+        option(options, "customData")?.let { components.put("minecraft:custom_data", it as Tag) }
+
+        val item = CompoundTag()
+        item.putString("id", option(options, "id").toString())
+        item.putInt("count", (option(options, "count") as? Number)?.toInt() ?: 1)
+        item.put("components", components)
+        return item
+    }
+
+    @JvmStatic
+    fun getSize(nbt: Tag): Int = when (nbt) {
+        is CompoundTag -> nbt.size()
+        is ListTag -> nbt.size
+        else -> throw IllegalArgumentException("Tag has no size: ${nbt.javaClass.simpleName}")
+    }
+
+    @JvmStatic
+    fun getKeys(nbt: Tag): Set<String> = compoundOf(nbt).keySet()
+
+    @JvmStatic
+    fun getEntries(nbt: Tag): Set<Map.Entry<String, Tag>> = compoundOf(nbt).entrySet()
+
+    @JvmStatic
+    fun hasKey(nbt: Tag, key: String): Boolean = compoundOf(nbt).contains(key)
+
+    @JvmStatic
+    fun removeKey(nbt: Tag, key: String): Tag? = compoundOf(nbt).remove(key)
+
+    @JvmStatic
+    fun getTag(nbt: Tag, key: String): Tag? = compoundOf(nbt).get(key)
+
+    @JvmStatic
+    fun setTag(nbt: Tag, key: String, value: Tag): Tag? = compoundOf(nbt).put(key, value)
+
+    @JvmStatic
+    fun getList(nbt: Tag, key: String): ListTag? = compoundOf(nbt).getList(key).orElse(null)
+
+    @JvmStatic
+    fun getStringAt(nbt: Tag, index: Int): String? = tagListOf(nbt).getString(index).orElse(null)
+
+    @JvmStatic
+    fun getCompoundAt(nbt: Tag, index: Int): CompoundTag? = tagListOf(nbt).getCompound(index).orElse(null)
+
+    @JvmStatic
+    fun addToList(nbt: Tag, value: Tag): Boolean = tagListOf(nbt).add(value)
+
+    @JvmStatic
+    fun getByte(nbt: Tag, key: String): Byte? = compoundOf(nbt).getByte(key).orElse(null)
+
+    @JvmStatic
+    fun getShort(nbt: Tag, key: String): Short? = compoundOf(nbt).getShort(key).orElse(null)
+
+    @JvmStatic
+    fun getInteger(nbt: Tag, key: String): Int? = compoundOf(nbt).getInt(key).orElse(null)
+
+    @JvmStatic
+    fun getLong(nbt: Tag, key: String): Long? = compoundOf(nbt).getLong(key).orElse(null)
+
+    @JvmStatic
+    fun getFloat(nbt: Tag, key: String): Float? = compoundOf(nbt).getFloat(key).orElse(null)
+
+    @JvmStatic
+    fun getDouble(nbt: Tag, key: String): Double? = compoundOf(nbt).getDouble(key).orElse(null)
+
+    @JvmStatic
+    fun getString(nbt: Tag, key: String): String? = compoundOf(nbt).getString(key).orElse(null)
+
+    @JvmStatic
+    fun getByteArray(nbt: Tag, key: String): ByteArray? = compoundOf(nbt).getByteArray(key).orElse(null)
+
+    @JvmStatic
+    fun getIntArray(nbt: Tag, key: String): IntArray? = compoundOf(nbt).getIntArray(key).orElse(null)
+
+    @JvmStatic
+    fun getLongArray(nbt: Tag, key: String): LongArray? = compoundOf(nbt).getLongArray(key).orElse(null)
+
+    @JvmStatic
+    fun getBoolean(nbt: Tag, key: String): Boolean? = compoundOf(nbt).getBoolean(key).orElse(null)
+
+    @JvmStatic
+    fun setByte(nbt: Tag, key: String, value: Byte) = compoundOf(nbt).putByte(key, value)
+
+    @JvmStatic
+    fun setShort(nbt: Tag, key: String, value: Short) = compoundOf(nbt).putShort(key, value)
+
+    @JvmStatic
+    fun setInteger(nbt: Tag, key: String, value: Int) = compoundOf(nbt).putInt(key, value)
+
+    @JvmStatic
+    fun setLong(nbt: Tag, key: String, value: Long) = compoundOf(nbt).putLong(key, value)
+
+    @JvmStatic
+    fun setFloat(nbt: Tag, key: String, value: Float) = compoundOf(nbt).putFloat(key, value)
+
+    @JvmStatic
+    fun setDouble(nbt: Tag, key: String, value: Double) = compoundOf(nbt).putDouble(key, value)
+
+    @JvmStatic
+    fun setString(nbt: Tag, key: String, value: String) = compoundOf(nbt).putString(key, value)
+
+    @JvmStatic
+    fun setByteArray(nbt: Tag, key: String, value: ByteArray) = compoundOf(nbt).putByteArray(key, value)
+
+    @JvmStatic
+    fun setIntArray(nbt: Tag, key: String, value: IntArray) = compoundOf(nbt).putIntArray(key, value)
+
+    @JvmStatic
+    fun setLongArray(nbt: Tag, key: String, value: LongArray) = compoundOf(nbt).putLongArray(key, value)
+
+    @JvmStatic
+    fun setBoolean(nbt: Tag, key: String, value: Boolean) = compoundOf(nbt).putBoolean(key, value)
+
+    private fun option(options: Map<*, *>, key: String): Any? = options[key]?.takeUnless(::isUndefined)
+
+    private fun compoundOf(nbt: Tag): CompoundTag = nbt as CompoundTag
+
+    private fun tagListOf(nbt: Tag): ListTag = nbt as ListTag
 
     @JvmStatic
     fun onTooltip(itemStack: ItemStack) {
